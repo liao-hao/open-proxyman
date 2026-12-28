@@ -87,9 +87,63 @@ func checkContentCoding(_ test: CoreAssertions) {
     } else {
         test.expect(false, "容器探测兜底应成功")
     }
+    checkContentCodingLimits(test)
     checkHTTPProtobuf(test)
     checkCursorBodies(test)
     checkJSONBodyPresentation(test)
+}
+
+private func checkContentCodingLimits(_ test: CoreAssertions) {
+    let nestedPlain = Data(String(repeating: "ProxyMirror nested content-encoding payload ", count: 6).utf8)
+    // Inner gzip is 67 bytes, double gzip is 87 bytes, quad gzip is 130 bytes.
+    let doubleGzip = ContentCodingFixtures.b64("H4sIAAAAAAACA5Pv5mAAASZmbo1T61d8OaujdUo/6IS3rp6nb6DHufPanme1L/qe9T7nf/KMd7iGx5ozJ/19AjkkjmUxmqgwp3MwMjAAAOyTH71DAAAA")
+    let quadGzip = ContentCodingFixtures.b64("H4sIAAAAAAACAwFrAJT/H4sIAAAAAAACA5Pv5mAAASbmye+fJTAwqqXl9Qa/Dq+xXL241Mv+Rcv2dfOW5y84vvPzrXnpW/V/zftq97z+U0/5jrbjs4zV/9YyWar0pRrOWmGwvNjAyICB4c1k+b3OQOMAn0i5GFcAAAD66xXFawAAAA==")
+
+    let fiveLayers = Array(repeating: "gzip", count: ContentCoding.maxEncodingLayers + 1)
+    if case .failure(.tooManyLayers)? = ContentCoding.decodeIfCompressed(quadGzip, encodings: fiveLayers) {
+        test.expect(true, "Content-Encoding chains deeper than maxEncodingLayers are rejected")
+    } else {
+        test.expect(false, "Content-Encoding chains deeper than maxEncodingLayers must fail with tooManyLayers")
+    }
+
+    let fourLayers = Array(repeating: "gzip", count: ContentCoding.maxEncodingLayers)
+    if case .success(let decoded)? = ContentCoding.decodeIfCompressed(quadGzip, encodings: fourLayers) {
+        test.equal(decoded.0, nestedPlain, "A 4-layer gzip chain within maxEncodingLayers decodes")
+        test.equal(decoded.1, "gzip + gzip + gzip + gzip", "4-layer chain preserves encoding label order")
+    } else {
+        test.expect(false, "A valid 4-layer gzip chain within budget should decode")
+    }
+
+    // Intermediate layer expands to 67 bytes, exceeding maxOutputBytes=60 even if prefix truncation is requested.
+    if case .failure(.outputLimit)? = ContentCoding.decodeIfCompressed(
+        doubleGzip, encodings: ["gzip", "gzip"], maxOutputBytes: 60) {
+        test.expect(true, "Intermediate layer expansion beyond maxOutputBytes is rejected")
+    } else {
+        test.expect(false, "Intermediate layer expansion beyond maxOutputBytes must fail with outputLimit")
+    }
+    if case .failure(.outputLimit)? = ContentCoding.decodeIfCompressed(
+        doubleGzip, encodings: ["gzip", "gzip"], maxOutputBytes: 60, allowTruncatedOutput: true) {
+        test.expect(true, "Intermediate layers remain bounded even when allowTruncatedOutput is enabled")
+    } else {
+        test.expect(false, "Intermediate layers must not bypass maxOutputBytes when allowTruncatedOutput is true")
+    }
+
+    // Individual layers are 67 bytes and 264 bytes (both < 300), but cumulative decoded bytes are 331 > 300.
+    if case .failure(.outputLimit)? = ContentCoding.decodeIfCompressed(
+        doubleGzip, encodings: ["gzip", "gzip"], maxOutputBytes: 300) {
+        test.expect(true, "Cumulative decoded bytes across layers respect maxOutputBytes")
+    } else {
+        test.expect(false, "Cumulative decoded bytes exceeding maxOutputBytes must fail with outputLimit")
+    }
+
+    // Exact cumulative budget (67 + 264 = 331 bytes) succeeds.
+    if case .success(let decoded)? = ContentCoding.decodeIfCompressed(
+        doubleGzip, encodings: ["gzip", "gzip"], maxOutputBytes: 331) {
+        test.equal(decoded.0, nestedPlain, "Chained decoding succeeds when cumulative bytes fit within maxOutputBytes")
+        test.equal(decoded.1, "gzip + gzip", "Two-layer gzip label is preserved")
+    } else {
+        test.expect(false, "Chained decoding within exact cumulative budget should succeed")
+    }
 }
 
 @MainActor
