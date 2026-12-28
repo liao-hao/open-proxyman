@@ -666,6 +666,8 @@ private struct ContentSideView: View {
                     compressedBody(Strings.Detail.theDecompressedBodyExceeds32Mib, rawHead: rawHead)
                 case .unsupported(let list):
                     compressedBody(Strings.Detail.unsupportedContentEncoding(String(describing: list.joined(separator: ", "))), rawHead: rawHead)
+                case .tooManyLayers:
+                    compressedBody(Strings.Detail.unsupportedContentEncoding(String(describing: contentEncodings.joined(separator: ", "))), rawHead: rawHead)
                 case .invalidStream:
                     compressedBody(Strings.Detail.unableToDecompressTheBody(String(describing: contentEncodings.joined(separator: ", "))), rawHead: rawHead)
                 }

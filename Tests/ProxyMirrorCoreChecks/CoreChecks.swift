@@ -37,7 +37,9 @@ package enum CoreCheckGroup: String, CaseIterable, Sendable {
             try assertions.run("checkMemoryPressure") { try checkMemoryPressure(assertions) }
             try assertions.run("checkPresentationBackup") { try checkPresentationBackup(assertions) }
         case .grpc: try assertions.run("checkGRPC") { try checkGRPC(assertions) }
-        case .capture: try assertions.run("checkCapture") { checkCapture(assertions) }
+        case .capture:
+            try assertions.run("checkCapture") { checkCapture(assertions) }
+            try assertions.run("checkProcessAttribution") { checkProcessAttribution(assertions) }
         case .contentCoding:
             try assertions.run("checkContentCoding") { checkContentCoding(assertions) }
             try assertions.run("checkInspectionBodies") { checkInspectionBodies(assertions) }

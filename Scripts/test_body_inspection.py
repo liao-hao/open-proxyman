@@ -68,6 +68,21 @@ for damaged in [Data(wire.dropLast()), Data(wire.dropLast(8)), wire + Data([0xff
 }
 if case .failure(.outputLimit)? = ContentCoding.decodeIfCompressed(wire, encodings: ["gzip"], maxOutputBytes: 16) { checks += 1 }
 else { fatalError("Detected gzip must retain the existing decompression budget") }
+let nestedPlain = Data(String(repeating: "ProxyMirror nested content-encoding payload ", count: 6).utf8)
+let doubleGzip = Data(base64Encoded: "H4sIAAAAAAACA5Pv5mAAASZmbo1T61d8OaujdUo/6IS3rp6nb6DHufPanme1L/qe9T7nf/KMd7iGx5ozJ/19AjkkjmUxmqgwp3MwMjAAAOyTH71DAAAA")!
+let quadGzip = Data(base64Encoded: "H4sIAAAAAAACAwFrAJT/H4sIAAAAAAACA5Pv5mAAASbmye+fJTAwqqXl9Qa/Dq+xXL241Mv+Rcv2dfOW5y84vvPzrXnpW/V/zftq97z+U0/5jrbjs4zV/9YyWar0pRrOWmGwvNjAyICB4c1k+b3OQOMAn0i5GFcAAAD66xXFawAAAA==")!
+if case .failure(.tooManyLayers)? = ContentCoding.decodeIfCompressed(quadGzip, encodings: Array(repeating: "gzip", count: ContentCoding.maxEncodingLayers + 1)) { checks += 1 }
+else { fatalError("Excessive Content-Encoding layer chains must fail with tooManyLayers") }
+if case .success(let quadDecoded)? = ContentCoding.decodeIfCompressed(quadGzip, encodings: Array(repeating: "gzip", count: ContentCoding.maxEncodingLayers)),
+   quadDecoded.0 == nestedPlain { checks += 1 }
+else { fatalError("Valid 4-layer gzip chain must decode") }
+if case .failure(.outputLimit)? = ContentCoding.decodeIfCompressed(doubleGzip, encodings: ["gzip", "gzip"], maxOutputBytes: 60) { checks += 1 }
+else { fatalError("Intermediate layer expansion beyond maxOutputBytes must fail") }
+if case .failure(.outputLimit)? = ContentCoding.decodeIfCompressed(doubleGzip, encodings: ["gzip", "gzip"], maxOutputBytes: 300) { checks += 1 }
+else { fatalError("Cumulative decoded bytes exceeding maxOutputBytes must fail") }
+if case .success(let doubleDecoded)? = ContentCoding.decodeIfCompressed(doubleGzip, encodings: ["gzip", "gzip"], maxOutputBytes: 331),
+   doubleDecoded.0 == nestedPlain { checks += 1 }
+else { fatalError("Chained gzip within exact cumulative budget must decode") }
 let jsonWire = Data(base64Encoded: "__JSON_GZIP__")!
 guard case .success(let json)? = ContentCoding.decodeIfCompressed(jsonWire, encodings: ContentCoding.inspectionEncodings(jsonWire, declared: [])) else {
     fatalError("Headerless JSON gzip must decode")

@@ -26,15 +26,28 @@ struct ProcessAppInfo: Equatable {
 final class ProcessAttribution: @unchecked Sendable {
     static let shared = ProcessAttribution()
 
+    private struct PendingLookup {
+        let deadline: DispatchTime
+        let completion: (ProcessAppInfo?) -> Void
+    }
+
+    static let lsofSnapshotArguments = ["-b", "-w", "-nP", "-iTCP", "-sTCP:ESTABLISHED"]
+    static let lsofSnapshotTimeout: DispatchTimeInterval = .milliseconds(1500)
+    static let maxPendingLookups = 512
+    static let defaultPendingTimeout: DispatchTimeInterval = .seconds(5)
+
     private let lock = NSLock()
     private var cache: [UInt16: ProcessAppInfo] = [:]     // 客户端临时端口 → App
-    private var pending: [UInt16: [(ProcessAppInfo?) -> Void]] = [:]
+    private var pending: [UInt16: [PendingLookup]] = [:]
+    private var pendingCount = 0
     private var snapshotScheduled = false
     private var timer: DispatchSourceTimer?
     private var enabled = true
 
     private let snapshotQueue = DispatchQueue(label: "proxymirror.process-attribution", qos: .utility)
     private let snapshot: (() -> [UInt16: ProcessAppInfo])?
+    private let lsofRunner: ([String], DispatchTime?) -> Data?
+    private let pendingTimeout: DispatchTimeInterval
     private let connectionQueue = DispatchQueue(label: "proxymirror.connection-attribution", qos: .userInitiated)
     private let connectionFallbackQueue = DispatchQueue(label: "proxymirror.connection-attribution-fallback", qos: .utility)
     private struct ConnectionEndpoint: Hashable {
@@ -54,6 +67,21 @@ final class ProcessAttribution: @unchecked Sendable {
 
     init(snapshot: (() -> [UInt16: ProcessAppInfo])? = nil) {
         self.snapshot = snapshot
+        self.lsofRunner = Self.lsof
+        self.pendingTimeout = Self.defaultPendingTimeout
+    }
+
+    init(snapshot: (() -> [UInt16: ProcessAppInfo])?, pendingTimeout: DispatchTimeInterval) {
+        self.snapshot = snapshot
+        self.lsofRunner = Self.lsof
+        self.pendingTimeout = pendingTimeout
+    }
+
+    init(lsofRunner: @escaping ([String], DispatchTime?) -> Data?,
+         pendingTimeout: DispatchTimeInterval = ProcessAttribution.defaultPendingTimeout) {
+        self.snapshot = nil
+        self.lsofRunner = lsofRunner
+        self.pendingTimeout = pendingTimeout
     }
 
     var isEnabled: Bool {
@@ -77,10 +105,20 @@ final class ProcessAttribution: @unchecked Sendable {
             completion(hit)
             return
         }
-        pending[peerPort, default: []].append(completion)
+        let now = DispatchTime.now()
+        let expired = purgeExpiredPendingLocked(now: now)
+        guard pendingCount < Self.maxPendingLookups else {
+            lock.unlock()
+            deliverExpired(expired)
+            completion(nil)
+            return
+        }
+        pending[peerPort, default: []].append(PendingLookup(deadline: now + pendingTimeout, completion: completion))
+        pendingCount += 1
         let schedule = !snapshotScheduled
         snapshotScheduled = true
         lock.unlock()
+        deliverExpired(expired)
         if schedule { scheduleSnapshot() }
     }
 
@@ -297,7 +335,42 @@ final class ProcessAttribution: @unchecked Sendable {
         // 缓存过大时整体清理（端口不复用旧映射价值低）
         lock.lock()
         if cache.count > 4096 { cache.removeAll() }
+        let expired = purgeExpiredPendingLocked()
         lock.unlock()
+        deliverExpired(expired)
+    }
+
+    private func purgeExpiredPendingLocked(now: DispatchTime = .now()) -> [(ProcessAppInfo?) -> Void] {
+        var expired: [(ProcessAppInfo?) -> Void] = []
+        var emptyPorts: [UInt16] = []
+        for (port, entries) in pending {
+            var remaining: [PendingLookup] = []
+            remaining.reserveCapacity(entries.count)
+            for entry in entries {
+                if entry.deadline <= now {
+                    expired.append(entry.completion)
+                    pendingCount -= 1
+                } else {
+                    remaining.append(entry)
+                }
+            }
+            if remaining.isEmpty {
+                emptyPorts.append(port)
+            } else if remaining.count != entries.count {
+                pending[port] = remaining
+            }
+        }
+        for port in emptyPorts {
+            pending.removeValue(forKey: port)
+        }
+        return expired
+    }
+
+    private func deliverExpired(_ completions: [(ProcessAppInfo?) -> Void]) {
+        guard !completions.isEmpty else { return }
+        DispatchQueue.main.async {
+            for completion in completions { completion(nil) }
+        }
     }
 
     private func scheduleSnapshot() {
@@ -308,7 +381,14 @@ final class ProcessAttribution: @unchecked Sendable {
 
     private func resolvePending() {
         lock.lock()
+        let expiredBefore = purgeExpiredPendingLocked()
         let ports = Array(pending.keys)
+        if ports.isEmpty {
+            snapshotScheduled = false
+            lock.unlock()
+            deliverExpired(expiredBefore)
+            return
+        }
         lock.unlock()
         let table = snapshot?() ?? runLSOF()
         var byPID: [Int: ProcessAppInfo] = [:]
@@ -321,16 +401,21 @@ final class ProcessAttribution: @unchecked Sendable {
         }
         var resolved: [([(ProcessAppInfo?) -> Void], ProcessAppInfo?)] = []
         lock.lock()
+        let expiredAfter = purgeExpiredPendingLocked()
         for port in ports {
+            guard let entries = pending.removeValue(forKey: port), !entries.isEmpty else { continue }
+            pendingCount -= entries.count
             let result = results[port] ?? ProcessAppInfo(pid: -1, name: "未知进程", bundleID: nil, bundleURL: nil)
             if enabled { cache[port] = result }
-            resolved.append((pending.removeValue(forKey: port) ?? [], enabled ? result : nil))
+            resolved.append((entries.map(\.completion), enabled ? result : nil))
         }
         let schedule = !pending.isEmpty
         snapshotScheduled = schedule
         lock.unlock()
+        let expired = expiredBefore + expiredAfter
         let callbacks = resolved
         DispatchQueue.main.async {
+            for completion in expired { completion(nil) }
             for (completions, info) in callbacks { for completion in completions { completion(info) } }
         }
         if schedule { scheduleSnapshot() }
@@ -338,10 +423,11 @@ final class ProcessAttribution: @unchecked Sendable {
 
     /// 执行 lsof 并解析 ESTABLISHED TCP 表：端口 → 进程
     func runLSOF() -> [UInt16: ProcessAppInfo] {
-        Self.lsof(["-nP", "-iTCP", "-sTCP:ESTABLISHED"]).map(Self.parse) ?? [:]
+        lsofRunner(Self.lsofSnapshotArguments, .now() + Self.lsofSnapshotTimeout).map(Self.parse) ?? [:]
     }
 
     private static func lsof(_ arguments: [String], deadline: DispatchTime? = nil) -> Data? {
+        if let deadline, deadline <= .now() { return nil }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
         task.arguments = arguments
@@ -350,15 +436,25 @@ final class ProcessAttribution: @unchecked Sendable {
         task.standardError = FileHandle.nullDevice
         do {
             try task.run()
-            let timeout = deadline.map { deadline in
+            let terminateWork = deadline.map { deadline in
                 let work = DispatchWorkItem { if task.isRunning { task.terminate() } }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline, execute: work)
                 return work
             }
-            defer { timeout?.cancel() }
+            let killWork = deadline.map { deadline in
+                let pid = task.processIdentifier
+                let work = DispatchWorkItem { if task.isRunning, pid > 0 { Darwin.kill(pid, SIGKILL) } }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline + .milliseconds(200), execute: work)
+                return work
+            }
+            defer {
+                terminateWork?.cancel()
+                killWork?.cancel()
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
-            guard task.terminationStatus == 0 || task.terminationStatus == 1 else { return nil }
+            guard task.terminationReason == .exit,
+                  task.terminationStatus == 0 || task.terminationStatus == 1 else { return nil }
             return data
         } catch {
             return nil

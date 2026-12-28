@@ -8,10 +8,12 @@ enum ContentCoding {
         case unsupported([String])   // 不支持的编码组合
         case invalidStream
         case outputLimit
+        case tooManyLayers
     }
 
     static let supported: Set<String> = ["gzip", "deflate", "br", "zstd"]
     static let maxDecodedBytes = 32 * 1024 * 1024
+    static let maxEncodingLayers = 4
 
     /// Inspection-only fallback for applications that gzip their payload without
     /// declaring Content-Encoding. Never rewrite captured headers or wire bytes,
@@ -31,18 +33,24 @@ enum ContentCoding {
                                    allowTruncatedOutput: Bool = false) -> Result<(Data, String), DecodeError>? {
         let list = encodings.map { $0.lowercased() }.filter { !$0.isEmpty && $0 != "identity" }
         guard !list.isEmpty, !data.isEmpty else { return nil }
+        guard list.count <= maxEncodingLayers else { return .failure(.tooManyLayers) }
         let unsupported = list.filter { !supported.contains($0) }
         guard unsupported.isEmpty else { return .failure(.unsupported(list)) }
         var current = data
         var labels: [String] = []
+        var remainingBudget = min(maxDecodedBytes, max(0, maxOutputBytes))
         let layers = Array(list.reversed())
         for (index, coding) in layers.enumerated() {
             let finalLayer = index == layers.count - 1
-            let limit = finalLayer ? min(maxDecodedBytes, max(0, maxOutputBytes)) : maxDecodedBytes
+            let limit = remainingBudget
             switch inflate(coding: coding, data: current, limit: limit,
                            prefix: finalLayer && allowTruncatedOutput) {
-            case .success(let out): current = out; labels.insert(coding, at: 0)
-            case .failure(let error): return .failure(error)
+            case .success(let out):
+                remainingBudget = max(0, remainingBudget - out.count)
+                current = out
+                labels.insert(coding, at: 0)
+            case .failure(let error):
+                return .failure(error)
             }
         }
         return .success((current, labels.joined(separator: " + ")))
